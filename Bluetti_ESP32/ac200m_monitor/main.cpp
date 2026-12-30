@@ -6,6 +6,7 @@
 #include "../DeviceType.h"
 #include "../Device_AC200M.h"
 #include "../utils.h"
+#include "Telemetry.h"
 
 namespace {
 constexpr uint8_t stationId = 1;
@@ -14,7 +15,7 @@ constexpr uint8_t firstRegister = 0x24;
 constexpr uint8_t registerCount = 0x5C - firstRegister + 1;
 constexpr size_t payloadSize = registerCount * 2;
 constexpr size_t responseSize = 3 + payloadSize + 2;
-constexpr unsigned long pollIntervalMs = 15000;
+constexpr unsigned long pollIntervalMs = 20000;
 constexpr unsigned long replyTimeoutMs = 5000;
 
 const NimBLEUUID bluettiService("0000ff00-0000-1000-8000-00805f9b34fb");
@@ -188,12 +189,18 @@ void printTelemetry(const uint8_t* response) {
     return;
   }
 
+  const Telemetry sample{
+      millis(), soc, fieldValue(response, AC_INPUT_POWER), fieldValue(response, DC_INPUT_POWER),
+      fieldValue(response, AC_OUTPUT_POWER), fieldValue(response, DC_OUTPUT_POWER),
+      acOn != 0, dcOn != 0, fieldValue(response, INTERNAL_PACK_VOLTAGE),
+  };
   Serial.printf(
       "[AC200M] uptime_ms=%lu soc_pct=%u ac_input_w=%u dc_input_w=%u "
       "ac_output_w=%u dc_output_w=%u ac_on=%u dc_on=%u pack_voltage_v=%.2f\n",
-      millis(), soc, fieldValue(response, AC_INPUT_POWER), fieldValue(response, DC_INPUT_POWER),
-      fieldValue(response, AC_OUTPUT_POWER), fieldValue(response, DC_OUTPUT_POWER), acOn, dcOn,
-      fieldValue(response, INTERNAL_PACK_VOLTAGE) / 100.0);
+      sample.uptimeMs, sample.soc, sample.acInputWatts, sample.dcInputWatts,
+      sample.acOutputWatts, sample.dcOutputWatts, sample.acOn, sample.dcOn,
+      sample.packCentivolts / 100.0);
+  queueTelemetry(sample);
 }
 }  // namespace
 
@@ -218,6 +225,11 @@ void setup() {
     return;
   }
   client->setConnectTimeout(15);
+  startTelemetryUpload();
+#ifdef AC200M_HTTPS_CONFIG
+  // Give Wi-Fi its first association attempt before the shared radio starts BLE discovery.
+  nextPoll = millis() + 10000;
+#endif
 }
 
 void loop() {
