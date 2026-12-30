@@ -145,6 +145,15 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.respond(200, json.dumps(latest).encode())
 
+    def do_HEAD(self):
+        if self.path != INGEST:
+            self.respond(404)
+        elif not self.authenticated(self.server.write_auth):
+            self.respond(401)
+        else:
+            print("Authenticated HTTPS connectivity check", flush=True)
+            self.respond(204)
+
     def do_POST(self):
         if self.path != INGEST:
             self.respond(404)

@@ -14,5 +14,5 @@ struct Telemetry {
   uint16_t packCentivolts;
 };
 
-void startTelemetryUpload();
+void startTelemetryUpload(const uint8_t (&stationMac)[6]);
 void queueTelemetry(const Telemetry& sample);

@@ -32,9 +32,8 @@ NimBLEClient* client;
 NimBLERemoteCharacteristic* requests;
 unsigned long nextPoll;
 
-bool configureLocalAddress() {
+bool configureLocalAddress(uint8_t (&address)[6]) {
   const uint8_t empty[6]{};
-  uint8_t address[6]{};
   if (esp_efuse_mac_get_default(address) == ESP_OK && memcmp(address, empty, sizeof(address)) != 0 &&
       (address[0] & 1) == 0) {
     return true;
@@ -87,9 +86,9 @@ bool findStation(NimBLEAddress& address) {
     }
     address = device.getAddress();
     ++matches;
-    Serial.printf("[BLE] Found %s at %s (address type %u, connectable %u, RSSI %d dBm)\n",
+    Serial.printf("[BLE] Found %s at %s (address type %u, advertisement type %u, RSSI %d dBm)\n",
                   name.c_str(), address.toString().c_str(), address.getType(),
-                  device.isConnectable(), device.getRSSI());
+                  device.getAdvType(), device.getRSSI());
   }
   scanner->clearResults();
 
@@ -207,10 +206,17 @@ void printTelemetry(const uint8_t* response) {
 void setup() {
   Serial.begin(115200);
   Serial.println("[AC200M] Read-only BLE monitor");
-  if (!configureLocalAddress()) {
+  uint8_t address[6]{};
+  if (!configureLocalAddress(address)) {
     Serial.println("[BLE] Could not initialize a valid local address");
     return;
   }
+  startTelemetryUpload(address);
+#ifdef AC200M_HTTPS_ENABLED
+  // Initialize Wi-Fi first, then restore the base MAC before starting BLE.
+  delay(10000);
+  esp_base_mac_addr_set(address);
+#endif
   NimBLEDevice::init("");
   NimBLEDevice::setMTU(185);
   NimBLEDevice::setPower(ESP_PWR_LVL_P9);
@@ -225,11 +231,6 @@ void setup() {
     return;
   }
   client->setConnectTimeout(15);
-  startTelemetryUpload();
-#ifdef AC200M_HTTPS_ENABLED
-  // Give Wi-Fi its first association attempt before the shared radio starts BLE discovery.
-  nextPoll = millis() + 10000;
-#endif
 }
 
 void loop() {
