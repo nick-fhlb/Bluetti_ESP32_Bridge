@@ -226,7 +226,7 @@ void setup() {
   }
   client->setConnectTimeout(15);
   startTelemetryUpload();
-#ifdef AC200M_HTTPS_CONFIG
+#ifdef AC200M_HTTPS_ENABLED
   // Give Wi-Fi its first association attempt before the shared radio starts BLE discovery.
   nextPoll = millis() + 10000;
 #endif

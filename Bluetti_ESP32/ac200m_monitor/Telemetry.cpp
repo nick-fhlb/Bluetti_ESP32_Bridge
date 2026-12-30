@@ -1,7 +1,7 @@
 #include "Telemetry.h"
 
-#ifdef AC200M_HTTPS_CONFIG
-#include AC200M_HTTPS_CONFIG
+#ifdef AC200M_HTTPS_ENABLED
+#include "ac200m_https_config.h"
 
 #include <HTTPClient.h>
 #include <WiFi.h>
@@ -111,7 +111,7 @@ void uploadTask(void*) {
 #endif
 
 void startTelemetryUpload() {
-#ifdef AC200M_HTTPS_CONFIG
+#ifdef AC200M_HTTPS_ENABLED
   queue = xQueueCreate(1, sizeof(Telemetry));
   if (queue == nullptr || xTaskCreate(uploadTask, "telemetry", 8192, nullptr, 1, nullptr) != pdPASS) {
     Serial.println("[HTTPS] Could not start upload task");
@@ -124,7 +124,7 @@ void startTelemetryUpload() {
 }
 
 void queueTelemetry(const Telemetry& sample) {
-#ifdef AC200M_HTTPS_CONFIG
+#ifdef AC200M_HTTPS_ENABLED
   if (queue != nullptr) {
     xQueueOverwrite(queue, &sample);
   }

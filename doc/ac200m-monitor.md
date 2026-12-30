@@ -43,7 +43,7 @@ ESP32-D0WDQ6 з 4 МБ флеш-пам’яті прошито через `/dev/
 
 ## Тестовий HTTPS-профіль
 
-Приватний C++-заголовок за межами репозиторію задає `telemetryWifiSsid`, `telemetryWifiPassword`, `telemetryUrl` з повною адресою HTTPS для POST, `telemetryWriteToken` і `telemetryRootCa` у PEM. Шлях передається через `-DAC200M_HTTPS_CONFIG=\"/absolute/path/firmware-config.h\"` у `PLATFORMIO_BUILD_FLAGS`. Ця тестова збірка містить мережеві облікові дані, тому її бінарник потрібно зберігати приватно.
+Приватний C++-заголовок `ac200m_https_config.h` за межами репозиторію задає `telemetryWifiSsid`, `telemetryWifiPassword`, `telemetryUrl` з повною адресою HTTPS для POST, `telemetryWriteToken` і `telemetryRootCa` у PEM. У `PLATFORMIO_BUILD_FLAGS` передаються `-DAC200M_HTTPS_ENABLED=1` і `-I/absolute/path/to/private-config`. Ця тестова збірка містить мережеві облікові дані, тому її бінарник потрібно зберігати приватно.
 
 Мережеве завдання працює окремо від BLE. У разі втрати мережі ESP32 повторює спроби Wi-Fi та тримає в пам’яті останнє вимірювання. Запис, старший за 30 секунд, відкидається перед передачею. Перед першою доставкою ESP32 синхронізує годинник і перевіряє сертифікат та ім’я HTTPS-хоста. Під час безперервної роботи кожен кадр BLE дає одне HTTPS-надсилання. Приймач повертає `202 Accepted`.
 
