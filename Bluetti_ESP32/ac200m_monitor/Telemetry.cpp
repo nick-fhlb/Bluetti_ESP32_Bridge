@@ -1,22 +1,33 @@
 #include "Telemetry.h"
 
-#ifdef AC200M_HTTPS_ENABLED
+#if defined(AC200M_WIFI_ENABLED) && defined(AC200M_HTTPS_ENABLED)
+#error "Choose either Wi-Fi diagnostics or HTTPS telemetry"
+#endif
+
+#if defined(AC200M_WIFI_ENABLED) || defined(AC200M_HTTPS_ENABLED)
+#include <WiFi.h>
+#include <esp_wifi.h>
+
+#ifdef AC200M_WIFI_ENABLED
+#include "ac200m_wifi_config.h"
+#else
 #include "ac200m_https_config.h"
 
 #include <HTTPClient.h>
-#include <WiFi.h>
 #include <WiFiClientSecure.h>
-#include <esp_wifi.h>
 #include <time.h>
+#endif
 
 namespace {
 constexpr uint32_t wifiRetryMs = 15000;
+uint8_t configuredStationMac[6];
+#ifdef AC200M_HTTPS_ENABLED
 constexpr uint32_t requestTimeoutMs = 5000;
 constexpr uint32_t probeRetryMs = 30000;
 constexpr uint32_t maxSampleAgeMs = 30000;
 constexpr time_t earliestSyncTime = 1704067200;  // 2024-01-01 UTC
 QueueHandle_t queue;
-uint8_t configuredStationMac[6];
+#endif
 
 bool validMac(const uint8_t (&mac)[6]) {
   const uint8_t zero[6]{};
@@ -50,6 +61,7 @@ bool configureWifiMac() {
   return true;
 }
 
+#ifdef AC200M_HTTPS_ENABLED
 int request(uint8_t* body = nullptr, size_t size = 0) {
   WiFiClientSecure tls;
   const char* protocols[] = {"http/1.1", nullptr};
@@ -88,47 +100,40 @@ int upload(const Telemetry& sample) {
   }
   return request(reinterpret_cast<uint8_t*>(body), size);
 }
+#endif
 
-void uploadTask(void*) {
+bool wifiReady() {
+  return WiFi.status() == WL_CONNECTED && static_cast<uint32_t>(WiFi.localIP()) != 0;
+}
+
+void networkTask(void*) {
   WiFi.persistent(false);
   WiFi.onEvent([](WiFiEvent_t, WiFiEventInfo_t info) {
-    Serial.printf("[WiFi] Disconnect reason=%u\n", info.wifi_sta_disconnected.reason);
+    Serial.printf("[WiFi] Disconnect reason=%u uptime_ms=%lu\n",
+                  info.wifi_sta_disconnected.reason, millis());
   }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
-  if (!WiFi.mode(WIFI_STA)) {
-    Serial.println("[WiFi] Could not start station mode");
-    vTaskDelete(nullptr);
-    return;
-  }
-  if (!configureWifiMac()) {
-    Serial.println("[WiFi] Interface has no valid unicast MAC address");
-    vTaskDelete(nullptr);
-    return;
+  WiFi.onEvent([](WiFiEvent_t, WiFiEventInfo_t) {
+    Serial.printf("[WiFi] Lost IP uptime_ms=%lu\n", millis());
+  }, ARDUINO_EVENT_WIFI_STA_LOST_IP);
+  while (!WiFi.mode(WIFI_STA) || !configureWifiMac()) {
+    Serial.println("[WiFi] Station initialization failed, retrying");
+    WiFi.mode(WIFI_OFF);
+    vTaskDelay(pdMS_TO_TICKS(wifiRetryMs));
   }
   // Pace retries so continuous Wi-Fi scans do not crowd out BLE on the same radio.
   WiFi.setAutoReconnect(false);
   WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
-  const int networks = WiFi.scanNetworks();
-  int bestRssi = -127;
-  int channel = 0;
-  for (int i = 0; i < networks; ++i) {
-    if (WiFi.SSID(i) == telemetryWifiSsid && WiFi.RSSI(i) > bestRssi) {
-      bestRssi = WiFi.RSSI(i);
-      channel = WiFi.channel(i);
-    }
-  }
-  WiFi.scanDelete();
-  Serial.printf("[WiFi] Scan networks=%d target_channel=%d target_rssi=%d dBm\n",
-                networks, channel, bestRssi);
   WiFi.begin(telemetryWifiSsid, telemetryWifiPassword);
   Serial.println("[WiFi] Connecting");
 
   bool connected = false;
+#ifdef AC200M_HTTPS_ENABLED
   bool probePending = false;
   unsigned long nextProbe = 0;
+#endif
   unsigned long lastWifiAttempt = millis();
   while (true) {
-    Telemetry sample;
-    if (WiFi.status() != WL_CONNECTED) {
+    if (!wifiReady()) {
       if (connected) {
         Serial.println("[WiFi] Connection lost");
         connected = false;
@@ -140,12 +145,16 @@ void uploadTask(void*) {
       }
     } else {
       if (!connected) {
-        Serial.println("[WiFi] Connected; synchronizing clock");
-        configTime(0, 0, "time.cloudflare.com", "pool.ntp.org");
+        Serial.printf("[WiFi] IP ready uptime_ms=%lu rssi=%d\n", millis(), WiFi.RSSI());
         connected = true;
+#ifdef AC200M_HTTPS_ENABLED
+        configTime(0, 0, "time.cloudflare.com", "pool.ntp.org");
         probePending = true;
         nextProbe = millis();
+#endif
       }
+#ifdef AC200M_HTTPS_ENABLED
+      Telemetry sample;
       const bool clockReady = time(nullptr) >= earliestSyncTime;
       if (clockReady && probePending && static_cast<int32_t>(millis() - nextProbe) >= 0) {
         const int status = request();
@@ -161,37 +170,53 @@ void uploadTask(void*) {
         }
         continue;
       }
+#endif
     }
     vTaskDelay(pdMS_TO_TICKS(500));
   }
 }
-}  // namespace
-#endif
-
-void startTelemetryUpload(const uint8_t (&stationMac)[6]) {
-#ifdef AC200M_HTTPS_ENABLED
+bool startNetwork(const uint8_t (&stationMac)[6]) {
   memcpy(configuredStationMac, stationMac, sizeof(configuredStationMac));
+#ifdef AC200M_HTTPS_ENABLED
   queue = xQueueCreate(1, sizeof(Telemetry));
   if (queue == nullptr) {
     Serial.println("[HTTPS] Could not allocate telemetry queue");
-    return;
+    return false;
   }
-  if (xTaskCreate(uploadTask, "telemetry", 8192, nullptr, 1, nullptr) != pdPASS) {
-    Serial.println("[HTTPS] Could not start upload task");
+#endif
+  Serial.printf("[WiFi] Starting after valid BLE sample uptime_ms=%lu\n", millis());
+  if (xTaskCreate(networkTask, "telemetry", 8192, nullptr, 1, nullptr) != pdPASS) {
+    Serial.println("[WiFi] Could not start network task");
+#ifdef AC200M_HTTPS_ENABLED
     vQueueDelete(queue);
     queue = nullptr;
-  }
-#else
-  (void)stationMac;
 #endif
-}
-
-void queueTelemetry(const Telemetry& sample) {
-#ifdef AC200M_HTTPS_ENABLED
-  if (queue != nullptr) {
-    xQueueOverwrite(queue, &sample);
+    return false;
   }
+  return true;
+}
+}  // namespace
+#endif
+
+void handleTelemetry(const Telemetry& sample, const uint8_t (&stationMac)[6]) {
+#if defined(AC200M_WIFI_ENABLED) || defined(AC200M_HTTPS_ENABLED)
+  // Only the BLE polling task calls this, once per validated response.
+  static bool started = false;
+  if (!started) {
+    started = startNetwork(stationMac);
+    if (!started) {
+      return;
+    }
+  }
+#ifdef AC200M_WIFI_ENABLED
+  const bool ready = wifiReady();
+  Serial.printf("[WiFi] sample_ms=%lu ready=%d rssi=%d\n", sample.uptimeMs, ready,
+                ready ? WiFi.RSSI() : 0);
+#else
+  xQueueOverwrite(queue, &sample);
+#endif
 #else
   (void)sample;
+  (void)stationMac;
 #endif
 }

@@ -33,6 +33,7 @@ struct Notification {
 };
 
 QueueHandle_t notifications;
+uint8_t stationMac[6];
 NimBLEClient* client;
 NimBLERemoteCharacteristic* requests;
 unsigned long nextPoll;
@@ -253,7 +254,7 @@ bool printTelemetry(const uint8_t* response) {
       sample.uptimeMs, sample.soc, sample.acInputWatts, sample.dcInputWatts,
       sample.acOutputWatts, sample.dcOutputWatts, sample.acOn, sample.dcOn,
       sample.packCentivolts / 100.0);
-  queueTelemetry(sample);
+  handleTelemetry(sample, stationMac);
   return true;
 }
 
@@ -270,17 +271,10 @@ void scheduleRetry() {
 void setup() {
   Serial.begin(115200);
   Serial.println("[AC200M] Read-only BLE monitor");
-  uint8_t address[6]{};
-  if (!configureLocalAddress(address)) {
+  if (!configureLocalAddress(stationMac)) {
     Serial.println("[BLE] Could not initialize a valid local address");
     return;
   }
-  startTelemetryUpload(address);
-#ifdef AC200M_HTTPS_ENABLED
-  // Initialize Wi-Fi first, then restore the base MAC before starting BLE.
-  delay(10000);
-  esp_base_mac_addr_set(address);
-#endif
   NimBLEDevice::init("");
   NimBLEDevice::setMTU(185);
   auto* scanner = NimBLEDevice::getScan();
