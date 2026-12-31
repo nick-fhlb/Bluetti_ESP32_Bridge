@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <NimBLEDevice.h>
 #include <Preferences.h>
+#include <atomic>
 #include <esp_mac.h>
 
 #include "../DeviceType.h"
@@ -17,10 +18,14 @@ constexpr size_t payloadSize = registerCount * 2;
 constexpr size_t responseSize = 3 + payloadSize + 2;
 constexpr unsigned long pollIntervalMs = 20000;
 constexpr unsigned long replyTimeoutMs = 5000;
+constexpr unsigned long retryDelayMs = 500;
+constexpr unsigned long backoffMs = 4000;
+constexpr unsigned maxRetries = 7;
+constexpr int noAdvertisement = 128;  // Outside the signed byte range of BLE RSSI.
 
-const NimBLEUUID bluettiService("0000ff00-0000-1000-8000-00805f9b34fb");
-const NimBLEUUID requestUuid("0000ff02-0000-1000-8000-00805f9b34fb");
-const NimBLEUUID responseUuid("0000ff01-0000-1000-8000-00805f9b34fb");
+const NimBLEUUID bluettiService(uint16_t{0xff00});
+const NimBLEUUID requestUuid(uint16_t{0xff02});
+const NimBLEUUID responseUuid(uint16_t{0xff01});
 
 struct Notification {
   size_t length;
@@ -31,6 +36,31 @@ QueueHandle_t notifications;
 NimBLEClient* client;
 NimBLERemoteCharacteristic* requests;
 unsigned long nextPoll;
+unsigned long nextConnect;
+unsigned failedAttempts;
+
+// Only the loop task starts connections. NimBLE callbacks run on the host task.
+class StationScanner : public NimBLEAdvertisedDeviceCallbacks {
+ public:
+  NimBLEAddress target;
+  std::atomic<int> rssi{noAdvertisement};
+
+  void onResult(NimBLEAdvertisedDevice* device) override {
+    const auto address = device->getAddress();
+    // NimBLE-Arduino 1.4.3's isConnectable() misses legacy ADV_IND (type 0).
+    const auto type = device->getAdvType();
+    if (address == target && address.getType() == target.getType() &&
+        (type == BLE_HCI_ADV_RPT_EVTYPE_ADV_IND || type == BLE_HCI_ADV_RPT_EVTYPE_DIR_IND)) {
+      rssi.store(device->getRSSI());
+    }
+  }
+} station;
+
+class LinkEvents : public NimBLEClientCallbacks {
+  void onDisconnect(NimBLEClient*) override {
+    Serial.printf("[BLE] Disconnected uptime_ms=%lu\n", millis());
+  }
+} linkEvents;
 
 bool configureLocalAddress(uint8_t (&address)[6]) {
   const uint8_t empty[6]{};
@@ -69,9 +99,9 @@ void receiveNotification(NimBLERemoteCharacteristic*, uint8_t* data, size_t leng
   xQueueSend(notifications, &notification, 0);
 }
 
-bool findStation(NimBLEAddress& address) {
+bool selectStation() {
   #ifdef AC200M_BLE_ADDRESS
-  address = NimBLEAddress(AC200M_BLE_ADDRESS, AC200M_BLE_ADDRESS_TYPE);
+  station.target = NimBLEAddress(AC200M_BLE_ADDRESS, AC200M_BLE_ADDRESS_TYPE);
   return true;
   #else
   NimBLEScan* scanner = NimBLEDevice::getScan();
@@ -84,10 +114,10 @@ bool findStation(NimBLEAddress& address) {
     if (name.compare(0, 6, "AC200M") != 0) {
       continue;
     }
-    address = device.getAddress();
+    station.target = device.getAddress();
     ++matches;
     Serial.printf("[BLE] Found %s at %s (address type %u, advertisement type %u, RSSI %d dBm)\n",
-                  name.c_str(), address.toString().c_str(), address.getType(),
+                  name.c_str(), station.target.toString().c_str(), station.target.getType(),
                   device.getAdvType(), device.getRSSI());
   }
   scanner->clearResults();
@@ -101,19 +131,39 @@ bool findStation(NimBLEAddress& address) {
 }
 
 bool connectStation() {
-  NimBLEAddress address;
-  if (!findStation(address)) {
+  static bool selected = false;
+  auto* scanner = NimBLEDevice::getScan();
+  if (!selected) {
+    if (!selectStation()) {
+      return false;
+    }
+    scanner->setAdvertisedDeviceCallbacks(&station);
+    selected = true;
+  }
+
+  station.rssi.store(noAdvertisement);
+  if (!scanner->start(5, nullptr, false)) {
+    Serial.println("[BLE] Scan failed");
     return false;
   }
-  Serial.printf("[BLE] Connecting to %s\n", address.toString().c_str());
-  if (!client->connect(address)) {
+  while (scanner->isScanning() && station.rssi.load() == noAdvertisement) {
+    delay(1);
+  }
+  if (!scanner->stop() || station.rssi.load() == noAdvertisement) {
+    Serial.println("[BLE] No connectable station advertisement");
+    return false;
+  }
+  Serial.printf("[BLE] Connecting attempt=%u rssi=%d uptime_ms=%lu\n",
+                failedAttempts + 1, station.rssi.load(), millis());
+  if (!client->connect(station.target)) {
     Serial.printf("[BLE] Connection failed (NimBLE status %d)\n", client->getLastError());
     return false;
   }
 
   auto* service = client->getService(bluettiService);
   if (service == nullptr) {
-    Serial.println("[BLE] BLUETTI service FF00 missing");
+    Serial.printf("[BLE] FF00 discovery failed status=%d connected=%d\n",
+                  client->getLastError(), client->isConnected());
     client->disconnect();
     return false;
   }
@@ -125,7 +175,7 @@ bool connectStation() {
     client->disconnect();
     return false;
   }
-  Serial.printf("[BLE] Connected to %s, MTU %u\n", address.toString().c_str(), client->getMTU());
+  Serial.printf("[BLE] Connected MTU=%u uptime_ms=%lu\n", client->getMTU(), millis());
   return true;
 }
 
@@ -162,7 +212,11 @@ bool readTelemetry(uint8_t (&response)[responseSize]) {
     }
     if (used == sizeof(response)) {
       const uint16_t receivedCrc = response[used - 2] | (response[used - 1] << 8);
-      return modbus_crc(response, used - 2) == receivedCrc;
+      if (modbus_crc(response, used - 2) != receivedCrc) {
+        Serial.println("[BLE] CRC mismatch");
+        return false;
+      }
+      return true;
     }
   }
   return false;
@@ -179,13 +233,13 @@ uint16_t fieldValue(const uint8_t* response, field_names name) {
   return UINT16_MAX;
 }
 
-void printTelemetry(const uint8_t* response) {
+bool printTelemetry(const uint8_t* response) {
   const uint16_t soc = fieldValue(response, TOTAL_BATTERY_PERCENT);
   const uint16_t acOn = fieldValue(response, AC_OUTPUT_ON);
   const uint16_t dcOn = fieldValue(response, DC_OUTPUT_ON);
   if (soc > 100 || acOn > 1 || dcOn > 1) {
     Serial.printf("[BLE] Out-of-range status values (SOC=%u AC=%u DC=%u)\n", soc, acOn, dcOn);
-    return;
+    return false;
   }
 
   const Telemetry sample{
@@ -200,6 +254,16 @@ void printTelemetry(const uint8_t* response) {
       sample.acOutputWatts, sample.dcOutputWatts, sample.acOn, sample.dcOn,
       sample.packCentivolts / 100.0);
   queueTelemetry(sample);
+  return true;
+}
+
+void scheduleRetry() {
+  if (++failedAttempts > maxRetries) {
+    failedAttempts = 0;
+    nextConnect = millis() + backoffMs;
+  } else {
+    nextConnect = millis() + retryDelayMs;
+  }
 }
 }  // namespace
 
@@ -219,37 +283,52 @@ void setup() {
 #endif
   NimBLEDevice::init("");
   NimBLEDevice::setMTU(185);
-  NimBLEDevice::setPower(ESP_PWR_LVL_P9);
   auto* scanner = NimBLEDevice::getScan();
-  scanner->setActiveScan(true);
-  scanner->setInterval(100);
-  scanner->setWindow(90);
+  scanner->setActiveScan(false);
+  scanner->setInterval(10);
+  scanner->setWindow(10);
   client = NimBLEDevice::createClient();
   notifications = xQueueCreate(8, sizeof(Notification));
   if (client == nullptr || notifications == nullptr) {
     Serial.println("[AC200M] Could not allocate BLE client or notification queue");
     return;
   }
-  client->setConnectTimeout(15);
+  client->setClientCallbacks(&linkEvents, false);
+  client->setConnectTimeout(7);
 }
 
 void loop() {
-  if (client == nullptr || notifications == nullptr ||
-      static_cast<int32_t>(millis() - nextPoll) < 0) {
-    delay(100);
+  if (client == nullptr || notifications == nullptr) {
+    delay(1000);
     return;
   }
-  nextPoll = millis() + pollIntervalMs;
-  if (!client->isConnected() && !connectStation()) {
-    nextPoll = millis() + 3000;
+  if (!client->isConnected()) {
+    requests = nullptr;
+    if (static_cast<int32_t>(millis() - nextConnect) < 0) {
+      delay(20);
+      return;
+    }
+    if (!connectStation()) {
+      requests = nullptr;
+      scheduleRetry();
+      return;
+    }
+    nextPoll = millis();
+  }
+  if (requests == nullptr || static_cast<int32_t>(millis() - nextPoll) < 0) {
+    delay(20);
     return;
   }
 
+  nextPoll = millis() + pollIntervalMs;
   uint8_t response[responseSize];
-  if (readTelemetry(response)) {
-    printTelemetry(response);
+  if (readTelemetry(response) && printTelemetry(response)) {
+    failedAttempts = 0;
+    nextConnect = millis();
   } else {
-    Serial.println("[BLE] No valid telemetry reply; reconnecting on the next poll");
+    Serial.printf("[BLE] No valid telemetry reply uptime_ms=%lu\n", millis());
+    requests = nullptr;
     client->disconnect();
+    scheduleRetry();
   }
 }
