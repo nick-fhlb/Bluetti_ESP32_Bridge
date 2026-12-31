@@ -154,6 +154,16 @@ bool connectStation() {
     Serial.println("[BLE] No connectable station advertisement");
     return false;
   }
+#ifdef AC200M_BLE_TRIAL_INTERVALS
+  // One trial per attempt. Units are 1.25 ms for connections and 0.625 ms for scanning.
+  struct Trial { uint16_t minimum, maximum, scan; };
+  static constexpr Trial trials[] = {
+      {24, 40, 16}, {12, 12, 48}, {24, 24, 96}, {40, 40, 16},
+      {16, 16, 32}, {32, 32, 80}, {60, 60, 48}, {24, 40, 160}};
+  static_assert(sizeof(trials) / sizeof(trials[0]) == maxRetries + 1, "One trial per retry");
+  const auto& trial = trials[failedAttempts];
+  client->setConnectionParams(trial.minimum, trial.maximum, 0, 600, trial.scan, trial.scan);
+#endif
   Serial.printf("[BLE] Connecting attempt=%u rssi=%d uptime_ms=%lu\n",
                 failedAttempts + 1, station.rssi.load(), millis());
   if (!client->connect(station.target)) {
@@ -276,6 +286,13 @@ void setup() {
     return;
   }
   NimBLEDevice::init("");
+#ifdef AC200M_BLE_HIGH_POWER
+  NimBLEDevice::setPower(ESP_PWR_LVL_P9, ESP_BLE_PWR_TYPE_DEFAULT);
+  NimBLEDevice::setPower(ESP_PWR_LVL_P9, ESP_BLE_PWR_TYPE_SCAN);
+  Serial.printf("[BLE] TX default=%d scan=%d dBm\n",
+                NimBLEDevice::getPower(ESP_BLE_PWR_TYPE_DEFAULT),
+                NimBLEDevice::getPower(ESP_BLE_PWR_TYPE_SCAN));
+#endif
   NimBLEDevice::setMTU(185);
   auto* scanner = NimBLEDevice::getScan();
   scanner->setActiveScan(false);
